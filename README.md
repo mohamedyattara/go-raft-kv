@@ -19,7 +19,7 @@ A fault-tolerant distributed key-value store built in Go, implementing the Raft 
 - **Chaos test suite** — 5 automated failure scenarios proving correctness under real failure conditions
 
 ## Architecture
-
+```
 ┌─────────────────────────────────────────────────────┐
 │ Client CLI │
 │ PUT key value / GET key │
@@ -35,6 +35,7 @@ A fault-tolerant distributed key-value store built in Go, implementing the Raft 
 └────┬────┘ └────┬────┘ └────┬────┘
 │ │ │
 └───────────┴───────────┘
+```
 Raft RPC over HTTP
 - RequestVote
 - AppendEntries
@@ -60,7 +61,7 @@ On every state change, nodes write `currentTerm`, `votedFor`, and `log` to a JSO
 ---
 
 ## Project Structure
-
+```
 go-raft-kv/
 ├── cmd/
 │ ├── node/ # Node entry point (CLI flags: --id, --address, --peers)
@@ -72,7 +73,7 @@ go-raft-kv/
 │ └── chaos_test.go # Chaos test suite
 ├── dashboard.html # Real-time observability dashboard
 └── README.md
-
+```
 
 ---
 
