@@ -82,8 +82,8 @@ func NewNode(id string, address string, peers []string) *Node {
 		heartbeatCh:      make(chan bool, 1),
 		voteCh:           make(chan bool, 1),
 		stepDownCh:       make(chan bool, 1),
-		electionTimeout:  time.Duration(150+rand.Intn(150)) * time.Millisecond,
-		heartbeatTimeout: 20 * time.Millisecond,
+		electionTimeout:  time.Duration(1500+rand.Intn(500)) * time.Millisecond,
+		heartbeatTimeout: 200 * time.Millisecond,
 	}
 	n.loadState()
 	return n
@@ -439,7 +439,7 @@ func (n *Node) applyEntries() {
 }
 func (n *Node) resetElectionTimeout() {
 	n.electionTimeout =
-		time.Duration(150+rand.Intn(150)) * time.Millisecond
+		time.Duration(1500+rand.Intn(500)) * time.Millisecond
 }
 func (n *Node) runElectionTimer() {
 	for {
