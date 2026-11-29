@@ -45,13 +45,13 @@ Each node runs 3 concurrent goroutines:
 - **Heartbeat sender** — leader sends AppendEntries to all followers every 50ms
 
 ### Leader Election
-Every node starts as a follower with a randomized election timeout (3-4.5s in dev, 150-300ms in prod). If no heartbeat is received before timeout, the node becomes a candidate, increments its term, votes for itself, and requests votes from peers. First candidate to reach majority becomes leader.
+Every node starts as a follower with a randomized election timeout between 1.5 and 2 seconds. If no heartbeat is received before timeout, the node becomes a candidate, increments its term, votes for itself, and requests votes from peers. First candidate to reach majority becomes leader.
 
 ### Log Replication
 All writes go to the leader. The leader appends the entry to its log, then replicates via AppendEntries RPC. Once a majority confirms, the entry is committed and applied to the KV store. The leader's commit index is piggybacked on heartbeats so followers apply committed entries.
 
 ### Fault Tolerance
-- **Leader crash** → followers detect missing heartbeat → new election → new leader in <500ms
+- **Leader crash** → followers detect missing heartbeat → new election → new leader in <3s
 - **Follower crash** → cluster continues as long as majority alive → restarted node catches up automatically
 - **Network partition** → minority partition cannot commit (no majority) → no split brain
 
@@ -71,6 +71,11 @@ go-raft-kv/
 │ └── node.go # Node struct, leader election, log replication, RPC handlers
 ├── tests/
 │ └── chaos_test.go # Chaos test suite
+├── diagnoser/
+│   ├── agent.py
+│   ├── cluster.py
+│   ├── scenarios.py
+│   └── eval.py
 ├── dashboard.html # Real-time observability dashboard
 └── README.md
 ```
@@ -132,8 +137,8 @@ Go's goroutines and channels map naturally onto Raft's concurrent requirements �
 **Why HTTP over gRPC?**
 Simplicity. HTTP makes the system easy to debug (curl any endpoint), easy to demo (browser dashboard), and straightforward to deploy. The performance tradeoff is irrelevant at this scale.
 
-**Why 3-4.5s election timeout in development?**
-Allows manual testing without nodes constantly triggering elections while you're typing commands. Production Raft uses 150-300ms.
+**Why 1.5–2s election timeout and 200ms heartbeat interval?**
+The randomized election timeout reduces the likelihood of simultaneous elections and split votes. The 200ms heartbeat interval allows followers to detect a missing leader while giving normal network communication enough time to occur between heartbeats.
 
 **Consistency over availability**
 When a node can't reach majority (e.g. 2 of 3 nodes down), it stops accepting writes rather than risking split brain. This follows Raft's design — CP not AP.
@@ -154,6 +159,59 @@ State is written to a `.tmp` file then renamed atomically. This prevents corrupt
 | `TestLeaderFailureDuringWrite` | No data corruption when leader dies mid-write |
 
 ---
+## LLM Cluster Diagnoser (Python)
+
+An LLM-powered diagnostic agent that investigates failures in the Go Raft cluster using tool calling. A Python harness launches the cluster, injects faults, and evaluates the agent's diagnosis against known ground truth.
+
+### How It Works
+
+- **Tool calling:** The LLM can request `get_status(node)` to inspect node health and `get_recent_logs(node, n)` to investigate recent events.
+- **Diagnosis:** The agent classifies cluster conditions into five categories: `no_fault`, `follower_crash`, `leader_crash`, `quorum_lost`, and `hung_node`.
+- **Fault injection:** A Python harness starts a three-node cluster and injects failures by killing or suspending node processes.
+- **Evaluation:** Each diagnosis is compared against the fault injected by the harness.
+
+**Dead vs. hung nodes:** A refused connection indicates a dead process, while a read timeout after a connection is accepted indicates a potentially frozen process.
+
+### Evaluation (Preliminary)
+
+Claude was evaluated across six fault scenarios, with three runs per scenario.
+
+| Scenario | Correct |
+|---|---:|
+| No fault | 3/3 |
+| Follower crash | 2/3 |
+| Leader crash | 3/3 |
+| Quorum lost | 3/3 |
+| Hung leader | 3/3 |
+| Hung follower | 3/3 |
+| **Overall** | **17/18 (94.4%)** |
+
+**Misclassification:** In one follower-crash test, the agent classified the failure as a leader crash. The dead node's historical log showed that it had previously become leader, but did not establish its role immediately before the crash.
+
+### Limitations
+
+- Only 18 evaluations across one model; results are preliminary, not a reliable benchmark.
+- Fault injection uses process termination and suspension, not actual network partitions.
+- The Raft implementation does not currently include check-quorum behavior, so a leader may continue reporting its role after losing quorum.
+- Historical logs can be misleading when leadership changes are not explicitly recorded.
+
+### Running the Diagnoser (Windows)
+
+Requires Go, Python, and an Anthropic API key.
+
+```powershell
+# Build the Raft node executable
+go build -o bin\raftnode.exe .\cmd\node
+
+# Install Python dependencies
+pip install anthropic requests psutil
+
+# Set your Anthropic API key
+$env:ANTHROPIC_API_KEY = "your-api-key"
+
+# Run three evaluations per scenario
+python diagnoser\eval.py 3
+```
 
 ## What I'd Do Differently
 

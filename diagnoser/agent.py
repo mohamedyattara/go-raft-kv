@@ -3,7 +3,7 @@ import anthropic
 from cluster import NODES
 
 client = anthropic.Anthropic()   # reads ANTHROPIC_API_KEY
-MODEL = "claude-sonnet-5-5"      # swap if your account uses a different model string
+MODEL = "claude-sonnet-5-5"      
 
 CATEGORIES = ["no_fault", "follower_crash", "leader_crash", "quorum_lost", "hung_node"]
 
