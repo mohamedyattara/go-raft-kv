@@ -2,18 +2,25 @@ import random
 from cluster import NODES
 
 
+def _leader(c):
+    leader = c.find_leader()
+    if leader is None:
+        raise RuntimeError("no single leader at injection time")
+    return leader
+
+
 def no_fault(c):
     return "no_fault"
 
 
 def kill_follower(c):
-    leader = c.find_leader()
+    leader = _leader(c)
     c.kill(random.choice([n for n in NODES if n != leader]))
     return "follower_crash"
 
 
 def kill_leader(c):
-    c.kill(c.find_leader())
+    c.kill(_leader(c))
     return "leader_crash"
 
 
@@ -24,12 +31,12 @@ def kill_two(c):
 
 
 def hang_leader(c):
-    c.hang(c.find_leader())
+    c.hang(_leader(c))
     return "hung_node"
 
 
 def hang_follower(c):
-    leader = c.find_leader()
+    leader = _leader(c)
     c.hang(random.choice([n for n in NODES if n != leader]))
     return "hung_node"
 

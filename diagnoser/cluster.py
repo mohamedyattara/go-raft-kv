@@ -2,7 +2,7 @@ import os, shutil, subprocess, tempfile, time
 import psutil
 import requests
 
-NODES = {"node-1": "localhost:8001", "node-2": "localhost:8002", "node-3": "localhost:8003"}
+NODES = {"node-1": "127.0.0.1:8001", "node-2": "127.0.0.1:8002", "node-3": "127.0.0.1:8003"}
 BINARY = os.environ.get("RAFT_BINARY", os.path.abspath(os.path.join("bin", "raftnode.exe")))
 
 
@@ -12,6 +12,8 @@ class Cluster:
         self.procs, self.logfiles = {}, {}
 
     def start(self):
+        if not os.path.exists(BINARY):
+            subprocess.run(["go", "build", "-o", BINARY, "./cmd/node"], check=True)
         for nid, addr in NODES.items():
             peers = ",".join(a for n, a in NODES.items() if n != nid)
             path = os.path.join(self.dir, f"{nid}.log")
@@ -23,13 +25,23 @@ class Cluster:
             )
 
     # ---- observation ----
-    def status(self, nid, timeout=1.5):
+    def status(self, nid, timeout=(3.5, 1.5)):   # (connect, read)
         try:
             return requests.get(f"http://{NODES[nid]}/status", timeout=timeout).json()
-        except requests.exceptions.Timeout:
+        except requests.exceptions.ReadTimeout:
             return {"error": "timeout: connection accepted but no response"}
-        except requests.exceptions.ConnectionError:
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
             return {"error": "connection refused"}
+
+    def wait_all_up(self, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            if all("error" not in self.status(n) for n in NODES):
+                return
+            time.sleep(0.5)
+        dead = [n for n, p in self.procs.items() if p.poll() is not None]
+        raise RuntimeError(f"not all nodes came up. exited: {dead}. "
+                           f"status: { {n: self.status(n) for n in NODES} }")
 
     def tail_logs(self, nid, n=30):
         with open(self.logfiles[nid][0]) as f:
@@ -48,6 +60,24 @@ class Cluster:
             time.sleep(0.5)
         raise RuntimeError("no stable leader elected")
 
+    def _leader_term(self):
+        sts = {n: self.status(n) for n in NODES}
+        leaders = [(n, s["term"]) for n, s in sts.items() if s.get("role") == "leader"]
+        terms = {s.get("term") for s in sts.values()}
+        return leaders[0] if len(leaders) == 1 and len(terms) == 1 else None
+
+    def wait_stable_leader(self, hold=3.0, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            first = self._leader_term()
+            if first:
+                time.sleep(hold)
+                if self._leader_term() == first:   # same leader, same term, `hold` seconds later
+                    return first[0]
+            else:
+                time.sleep(0.5)
+        raise RuntimeError("leader never stabilized")
+
     def put(self, leader, key, val):
         try:
             requests.post(f"http://{NODES[leader]}/client-request",
@@ -62,7 +92,7 @@ class Cluster:
 
     def hang(self, nid):
         # Suspend freezes the process: the port stays open, nothing answers.
-     psutil.Process(self.procs[nid].pid).suspend()
+        psutil.Process(self.procs[nid].pid).suspend()
 
     def shutdown(self):
         for p in self.procs.values():
@@ -74,3 +104,4 @@ class Cluster:
         for _, f in self.logfiles.values():
             f.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+        

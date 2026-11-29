@@ -10,3 +10,4 @@ raft-node.exe~
 results.json
 bin/
 .env
+__pycache__/
