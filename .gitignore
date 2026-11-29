@@ -6,3 +6,7 @@
 raft-node.exe~ 
 *.exe 
 *.state.json 
+*.log
+results.json
+bin/
+.env
