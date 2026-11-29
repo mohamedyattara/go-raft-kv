@@ -3,7 +3,7 @@ package raft
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"log"
 	"math/rand"
 	"net/http"
 	"os"
@@ -91,7 +91,7 @@ func NewNode(id string, address string, peers []string) *Node {
 }
 
 func (n *Node) Start() {
-	fmt.Printf("Node %s starting on %s as %s\n", n.id, n.address, n.role)
+	log.Printf("Node %s starting on %s as %s\n", n.id, n.address, n.role)
 
 	go n.runElectionTimer()
 	go n.startHTTPServer()
@@ -119,9 +119,9 @@ func (n *Node) startHTTPServer() {
 		Handler: corsHandler,
 	}
 
-	fmt.Printf("Node %s listening on %s\n", n.id, n.address)
+	log.Printf("Node %s listening on %s\n", n.id, n.address)
 	if err := server.ListenAndServe(); err != nil {
-		fmt.Printf("Node %s HTTP server error: %s\n", n.id, err)
+		log.Printf("Node %s HTTP server error: %s\n", n.id, err)
 	}
 }
 
@@ -134,7 +134,7 @@ func (n *Node) persist() {
 
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
-		fmt.Printf("Node %s: FATAL failed to marshal persistent state: %s\n", n.id, err)
+		log.Printf("Node %s: FATAL failed to marshal persistent state: %s\n", n.id, err)
 		return
 	}
 
@@ -142,12 +142,12 @@ func (n *Node) persist() {
 	tmpFilename := filename + ".tmp"
 
 	if err := os.WriteFile(tmpFilename, data, 0644); err != nil {
-		fmt.Printf("Node %s: FATAL failed to write persistent state: %s\n", n.id, err)
+		log.Printf("Node %s: FATAL failed to write persistent state: %s\n", n.id, err)
 		return
 	}
 
 	if err := os.Rename(tmpFilename, filename); err != nil {
-		fmt.Printf("Node %s: FATAL failed to commit persistent state: %s\n", n.id, err)
+		log.Printf("Node %s: FATAL failed to commit persistent state: %s\n", n.id, err)
 		return
 	}
 }
@@ -158,16 +158,16 @@ func (n *Node) loadState() {
 	data, err := os.ReadFile(filename)
 	if err != nil {
 		if os.IsNotExist(err) {
-			fmt.Printf("Node %s: no persisted state found, starting fresh\n", n.id)
+			log.Printf("Node %s: no persisted state found, starting fresh\n", n.id)
 			return
 		}
-		fmt.Printf("Node %s: FATAL failed to read persistent state: %s\n", n.id, err)
+		log.Printf("Node %s: FATAL failed to read persistent state: %s\n", n.id, err)
 		return
 	}
 
 	var state PersistentState
 	if err := json.Unmarshal(data, &state); err != nil {
-		fmt.Printf("Node %s: FATAL failed to parse persistent state: %s\n", n.id, err)
+		log.Printf("Node %s: FATAL failed to parse persistent state: %s\n", n.id, err)
 		return
 	}
 
@@ -175,7 +175,7 @@ func (n *Node) loadState() {
 	n.votedFor = state.VotedFor
 	n.log = state.Log
 
-	fmt.Printf("Node %s: restored state - term=%d votedFor=%s logLen=%d\n",
+	log.Printf("Node %s: restored state - term=%d votedFor=%s logLen=%d\n",
 		n.id, n.currentTerm, n.votedFor, len(n.log))
 }
 
@@ -282,7 +282,7 @@ func (n *Node) handleAppendEntries(w http.ResponseWriter, r *http.Request) {
 
 	n.role = "follower"
 	n.leaderID = req.LeaderID
-	//fmt.Printf("Node %s received heartbeat from %s term %d\n", n.id, req.LeaderID, req.Term)
+	//log.Printf("Node %s received heartbeat from %s term %d\n", n.id, req.LeaderID, req.Term)
 	select {
 	case n.heartbeatCh <- true:
 	default:
@@ -332,7 +332,7 @@ func (n *Node) handleAppendEntries(w http.ResponseWriter, r *http.Request) {
 			n.commitIndex = lastNewIndex
 		}
 		n.applyEntries()
-		fmt.Printf("Node %s applied entries up to index %d\n", n.id, n.commitIndex)
+		log.Printf("Node %s applied entries up to index %d\n", n.id, n.commitIndex)
 	}
 
 	resp.Success = true
@@ -388,7 +388,7 @@ func (n *Node) handleClientRequest(w http.ResponseWriter, r *http.Request) {
 		n.mu.Lock()
 		if n.commitIndex >= logIndex {
 			n.mu.Unlock()
-			fmt.Printf("Node %s committed entry %d: %s\n", n.id, logIndex, command)
+			log.Printf("Node %s committed entry %d: %s\n", n.id, logIndex, command)
 			json.NewEncoder(w).Encode(map[string]string{
 				"status": "ok",
 			})
@@ -472,14 +472,14 @@ func (n *Node) startElection() {
 	term := n.currentTerm
 	n.mu.Unlock()
 
-	fmt.Printf("Node %s starting election for term %d\n", n.id, term)
+	log.Printf("Node %s starting election for term %d\n", n.id, term)
 
 	if len(n.peers) == 0 {
 		n.mu.Lock()
 		n.role = "leader"
 		n.resetLeaderState()
 		n.mu.Unlock()
-		fmt.Printf("Node %s became leader for term %d (single node)\n", n.id, term)
+		log.Printf("Node %s became leader for term %d (single node)\n", n.id, term)
 		go n.runHeartbeatSender()
 		return
 	}
@@ -514,7 +514,7 @@ func (n *Node) startElection() {
 				var totalNodes int = len(n.peers) + 1
 				if votes > totalNodes/2 && n.role != "leader" {
 					n.role = "leader"
-					fmt.Printf("Node %s became leader for term %d\n", n.id, term)
+					log.Printf("Node %s became leader for term %d\n", n.id, term)
 					n.resetLeaderState()
 					n.persist()
 					go n.runHeartbeatSender()
@@ -627,7 +627,7 @@ func (n *Node) tryCommit() {
 		if replicated > totalNodes/2 {
 			n.commitIndex = idx
 			n.applyEntries()
-			fmt.Printf("Node %s committed index %d\n", n.id, idx)
+			log.Printf("Node %s committed index %d\n", n.id, idx)
 			break
 		}
 	}
