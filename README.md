@@ -1,7 +1,10 @@
 \# go-raft-kv
 
 
-A fault-tolerant distributed key-value store built in Go, implementing the Raft consensus algorithm from scratch. Designed to demonstrate real distributed systems engineering — not just theory.
+A fault-tolerant distributed key-value store in Go, implementing the Raft consensus algorithm
+from scratch (leader election, log replication, persistence, automatic failover). Includes a
+Python LLM agent that uses tool calling to diagnose cluster failures, evaluated against a
+fault-injection harness (17/18 correct across six scenarios).
 
 ## Demo
 > 3-node cluster with live leader election, log replication, and automatic failover.
@@ -10,7 +13,7 @@ A fault-tolerant distributed key-value store built in Go, implementing the Raft 
 
 ## Features
 
-- **Leader election** — randomized timeouts prevent split votes; new leader elected in under 500ms after failure
+- **Leader election** — randomized timeouts prevent split votes; new leader elected in under 3s after failure
 - **Log replication** — writes replicated to majority before commit; no data loss on leader crash
 - **Persistent state** — nodes persist term, vote, and log to disk; survive restarts and rejoin cluster automatically
 - **Log reconciliation** — restarted nodes automatically catch up on missed entries via leader-driven sync
@@ -42,7 +45,7 @@ Raft RPC over HTTP
 Each node runs 3 concurrent goroutines:
 - **HTTP server** — receives RPCs from peers and commands from clients
 - **Election timer** — triggers leader election if no heartbeat received within timeout
-- **Heartbeat sender** — leader sends AppendEntries to all followers every 50ms
+- **Heartbeat sender** — leader sends AppendEntries to all followers every 200ms
 
 ### Leader Election
 Every node starts as a follower with a randomized election timeout between 1.5 and 2 seconds. If no heartbeat is received before timeout, the node becomes a candidate, increments its term, votes for itself, and requests votes from peers. First candidate to reach majority becomes leader.
