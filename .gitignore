@@ -11,3 +11,4 @@ results.json
 bin/
 .env
 __pycache__/
+raftnode
