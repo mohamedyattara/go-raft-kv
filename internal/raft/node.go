@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+// rpcClient is used for all node-to-node requests. The timeout keeps a dead or
+// unreachable peer from blocking forever: without it, each 200ms heartbeat
+// would start a goroutine that never finishes.
+var rpcClient = &http.Client{Timeout: 150 * time.Millisecond}
+
 type Node struct {
 	// identity
 	id       string
@@ -535,7 +540,7 @@ func (n *Node) sendVoteRequest(peer string, req VoteRequest) (VoteResponse, erro
 		return VoteResponse{}, err
 	}
 
-	resp, err := http.Post("http://"+peer+"/request-vote", "application/json", bytes.NewBuffer(body))
+	resp, err := rpcClient.Post("http://"+peer+"/request-vote", "application/json", bytes.NewBuffer(body))
 	if err != nil {
 		return VoteResponse{}, err
 	}
@@ -638,7 +643,7 @@ func (n *Node) sendAppendEntries(peer string, req AppendEntriesRequest) (AppendE
 		return AppendEntriesResponse{}, err
 	}
 
-	resp, err := http.Post("http://"+peer+"/append-entries", "application/json", bytes.NewBuffer(body))
+	resp, err := rpcClient.Post("http://"+peer+"/append-entries", "application/json", bytes.NewBuffer(body))
 	if err != nil {
 		return AppendEntriesResponse{}, err
 	}
