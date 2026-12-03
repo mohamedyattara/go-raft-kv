@@ -1,10 +1,9 @@
-\# go-raft-kv
-
+# go-raft-kv
 
 A fault-tolerant distributed key-value store in Go, implementing the Raft consensus algorithm
-from scratch (leader election, log replication, persistence, automatic failover). Includes a
-Python LLM agent that uses tool calling to diagnose cluster failures, evaluated against a
-fault-injection harness (17/18 correct across six scenarios).
+from scratch (leader election, log replication, persistence, automatic failover), deployed on
+a 3-VM cluster in Azure. Includes a Python LLM agent that uses tool calling to diagnose cluster
+failures, evaluated against a fault-injection harness (17/18 correct across six scenarios).
 
 ## Demo
 > 3-node cluster with live leader election, log replication, and automatic failover.
@@ -18,30 +17,27 @@ fault-injection harness (17/18 correct across six scenarios).
 - **Persistent state** — nodes persist term, vote, and log to disk; survive restarts and rejoin cluster automatically
 - **Log reconciliation** — restarted nodes automatically catch up on missed entries via leader-driven sync
 - **Fault tolerance** — cluster survives minority node failures (1 of 3, 2 of 5)
+- **Bounded RPCs** — every node-to-node request has a timeout, so an unreachable peer can't stall the leader
 - **Observability dashboard** — real-time web UI showing cluster state, leader, term, commit index, and KV store across all nodes
 - **Chaos test suite** — 5 automated failure scenarios proving correctness under real failure conditions
+- **Cloud deployment** — runs on 3 Azure Linux VMs as systemd services, with zero-downtime rolling upgrades
 
 ## Architecture
 ```
-┌─────────────────────────────────────────────────────┐
-│ Client CLI │
-│ PUT key value / GET key │
-└────────────────────┬────────────────────────────────┘
-│ HTTP
-┌───────────┼───────────┐
-▼ ▼ ▼
-┌─────────┐ ┌─────────┐ ┌─────────┐
-│ Node 1 │ │ Node 2 │ │ Node 3 │
-│:8001 │ │:8002 │ │:8003 │
-│ │ │ │ │ │
-│ leader? │ │follower?│ │follower?│
-└────┬────┘ └────┬────┘ └────┬────┘
-│ │ │
-└───────────┴───────────┘
+            ┌─────────────────────────────────────┐
+            │             Client CLI              │
+            │     PUT key value / GET key         │
+            └──────────────────┬──────────────────┘
+                               │ HTTP
+            ┌──────────────────┼──────────────────┐
+            ▼                  ▼                  ▼
+       ┌─────────┐        ┌─────────┐        ┌─────────┐
+       │ Node 1  │        │ Node 2  │        │ Node 3  │
+       │ leader? │◄──────►│follower?│◄──────►│follower?│
+       └─────────┘        └─────────┘        └─────────┘
+              Raft RPC over HTTP (RequestVote, AppendEntries)
 ```
-Raft RPC over HTTP
-- RequestVote
-- AppendEntries
+
 Each node runs 3 concurrent goroutines:
 - **HTTP server** — receives RPCs from peers and commands from clients
 - **Election timer** — triggers leader election if no heartbeat received within timeout
@@ -63,23 +59,91 @@ On every state change, nodes write `currentTerm`, `votedFor`, and `log` to a JSO
 
 ---
 
+## Cloud Deployment (Azure)
+
+The cluster runs on three Linux VMs in Azure, communicating over a private network.
+
+```
+                 Your laptop (only allowed IP)
+                  │ SSH :22     │ HTTP :8001 (dashboard, client)
+   ┌──────────────┼─────────────┼──────────────────────────┐
+   │  Azure virtual network 10.0.0.0/16  (firewall: NSG)   │
+   │                                                        │
+   │   raft-node-1          raft-node-2          raft-node-3│
+   │   10.0.0.4:8001 ◄────► 10.0.0.5:8001 ◄────► 10.0.0.6  │
+   │        Raft RPC over the private network               │
+   └────────────────────────────────────────────────────────┘
+        VMs placed in an availability set (separate fault domains)
+```
+
+- **Private networking:** nodes talk to each other on private IPs; Raft traffic never leaves the virtual network.
+- **Firewall:** a network security group allows SSH and port 8001 only from one trusted IP. Everything else from the internet is blocked.
+- **Failure isolation:** the VMs are spread across separate fault domains (separate racks, power, and network switches), so one hardware failure takes down at most one node.
+- **systemd:** each node runs as a service that starts on boot and restarts automatically 2 seconds after a crash.
+- **Rolling upgrades:** new versions are deployed one node at a time, followers first and leader last, so a majority stays up and the cluster keeps serving the whole time.
+
+### Tested on Azure
+
+| Test | Result |
+|---|---|
+| Replication | `PUT` on the leader appears on all 3 VMs |
+| Write to a follower | Rejected with `not_leader` and the current leader's ID |
+| Leader restart during rolling upgrade | New leader elected; cluster kept serving |
+| Process crash (`kill -9`) | systemd restarted the node ~3s later; state restored from disk |
+
+### Deploy it yourself
+
+```bash
+# Build a Linux binary (from Windows PowerShell: $env:GOOS="linux"; $env:GOARCH="amd64")
+GOOS=linux GOARCH=amd64 go build -o raftnode ./cmd/node
+
+# Copy the binary and dashboard to each VM, then install as a systemd service
+scp raftnode dashboard.html azureuser@<vm-ip>:~/
+```
+
+Example unit file (`/etc/systemd/system/raftnode.service`):
+```ini
+[Service]
+User=azureuser
+WorkingDirectory=/opt/raftkv
+ExecStart=/opt/raftkv/raftnode -id node-1 -address 10.0.0.4:8001 -peers 10.0.0.5:8001,10.0.0.6:8001
+Restart=always
+RestartSec=2
+```
+
+---
+
+## A Bug Local Testing Hid
+
+Moving to real machines exposed a failure mode that never appeared on localhost.
+
+**Locally,** a killed node's operating system immediately answers "connection refused," so failed RPCs return in milliseconds. **On real infrastructure,** a powered-off VM or a network partition doesn't answer at all, so requests hang.
+
+The leader sends heartbeats every 200ms, each in a new goroutine, using Go's default HTTP client, which has no overall request timeout. With an unreachable follower, those requests would never finish. Goroutines and open connections would pile up until the leader ran out of file descriptors and couldn't reach the *healthy* follower either. One dead node could have taken down the whole cluster.
+
+**Fix:** all node-to-node RPCs use a shared `http.Client` with a 150ms timeout. That's well above normal round-trip time and below the 200ms heartbeat interval, so at most one request per dead peer is ever waiting.
+
+The dashboard had the same problem: one hanging `fetch` froze every card during failover, the exact moment worth watching. It now cancels requests after 800ms with `AbortSignal.timeout`.
+
+---
+
 ## Project Structure
 ```
 go-raft-kv/
 ├── cmd/
-│ ├── node/ # Node entry point (CLI flags: --id, --address, --peers)
-│ └── client/ # Client CLI (PUT/GET commands)
+│   ├── node/        # Node entry point (CLI flags: --id, --address, --peers)
+│   └── client/      # Client CLI (PUT/GET commands)
 ├── internal/
-│ └── raft/ # Core Raft implementation
-│ └── node.go # Node struct, leader election, log replication, RPC handlers
+│   └── raft/
+│       └── node.go  # Node struct, leader election, log replication, RPC handlers
 ├── tests/
-│ └── chaos_test.go # Chaos test suite
+│   └── chaos_test.go  # Chaos test suite
 ├── diagnoser/
 │   ├── agent.py
 │   ├── cluster.py
 │   ├── scenarios.py
 │   └── eval.py
-├── dashboard.html # Real-time observability dashboard
+├── dashboard.html   # Real-time observability dashboard
 └── README.md
 ```
 
@@ -124,6 +188,8 @@ go run cmd/client/main.go --target=localhost:8001 GET name
 
 http://localhost:8001
 
+For a remote cluster, pass the node addresses in the URL:
+`http://<node-ip>:8001/?nodes=<ip1>:8001,<ip2>:8001,<ip3>:8001`
 
 **5. Run chaos tests:**
 ```bash
@@ -142,6 +208,9 @@ Simplicity. HTTP makes the system easy to debug (curl any endpoint), easy to dem
 
 **Why 1.5–2s election timeout and 200ms heartbeat interval?**
 The randomized election timeout reduces the likelihood of simultaneous elections and split votes. The 200ms heartbeat interval allows followers to detect a missing leader while giving normal network communication enough time to occur between heartbeats.
+
+**Why a 150ms RPC timeout?**
+It has to be longer than a healthy round trip (a few milliseconds, even across VMs) and shorter than the heartbeat interval, so requests to a dead peer never overlap. A single slow heartbeat is harmless: a follower must miss about 7 in a row before its election timeout fires.
 
 **Consistency over availability**
 When a node can't reach majority (e.g. 2 of 3 nodes down), it stops accepting writes rather than risking split brain. This follows Raft's design — CP not AP.
@@ -162,6 +231,7 @@ State is written to a `.tmp` file then renamed atomically. This prevents corrupt
 | `TestLeaderFailureDuringWrite` | No data corruption when leader dies mid-write |
 
 ---
+
 ## LLM Cluster Diagnoser (Python)
 
 An LLM-powered diagnostic agent that investigates failures in the Go Raft cluster using tool calling. A Python harness launches the cluster, injects faults, and evaluates the agent's diagnosis against known ground truth.
@@ -222,6 +292,6 @@ python diagnoser\eval.py 3
 - **Log compaction (snapshots)** — log grows unbounded; production systems periodically snapshot state and truncate old log entries
 - **gRPC transport** — would reduce serialization overhead and provide better type safety for inter-node RPCs
 - **Read leases** — currently all reads go to leader; read leases would allow followers to serve reads safely
-
-
-
+- **Check-quorum** — a leader should step down when it can't reach a majority, instead of reporting itself as leader
+- **Availability zones** — spreading nodes across separate datacenters (not just racks) would survive a full datacenter outage
+- **Infrastructure as code** — define the VMs, network, and firewall in Terraform or Bicep instead of CLI commands
