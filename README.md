@@ -2,8 +2,9 @@
 
 A fault-tolerant distributed key-value store in Go, implementing the Raft consensus algorithm
 from scratch (leader election, log replication, persistence, automatic failover), deployed on
-a 3-VM cluster in Azure. Includes a Python LLM agent that uses tool calling to diagnose cluster
-failures, evaluated against a fault-injection harness (17/18 correct across six scenarios).
+a 3-VM cluster in Azure. Includes a Python LLM agent that diagnoses cluster failures through
+tools served by a read-only MCP server, evaluated against a fault-injection harness
+(51/52 correct across three evaluations).
 
 ## Demo
 > 3-node cluster with live leader election, log replication, and automatic failover.
@@ -139,7 +140,8 @@ go-raft-kv/
 ├── tests/
 │   └── chaos_test.go  # Chaos test suite
 ├── diagnoser/
-│   ├── agent.py
+│   ├── agent.py       # MCP client + Claude tool-calling loop
+│   ├── mcp_server.py  # read-only MCP server (get_status, get_recent_logs)
 │   ├── cluster.py
 │   ├── scenarios.py
 │   └── eval.py
@@ -234,39 +236,76 @@ State is written to a `.tmp` file then renamed atomically. This prevents corrupt
 
 ## LLM Cluster Diagnoser (Python)
 
-An LLM-powered diagnostic agent that investigates failures in the Go Raft cluster using tool calling. A Python harness launches the cluster, injects faults, and evaluates the agent's diagnosis against known ground truth.
+An LLM agent that investigates failures in the Raft cluster using tool calling. Its tools are
+served by a **read-only MCP server**, and a Python harness injects real faults and scores each
+diagnosis against ground truth.
+
+### Architecture
+
+```
+ eval.py (harness)                    agent.py (MCP client)               mcp_server.py (MCP server)
+ ─────────────────                    ─────────────────────               ──────────────────────────
+ start cluster ──► inject fault ──►   list_tools() ─────────────────────► get_status(node)
+ (kill / suspend)                     Claude (Sonnet) picks a tool        get_recent_logs(node, n)
+                                      call_tool()  ─────────────────────►        │
+ compare diagnosis ◄── submit_diagnosis                                          ▼
+ to injected fault                                                       Raft nodes (/status, logs)
+```
+
+- **MCP server (`mcp_server.py`):** exposes `get_status` and `get_recent_logs` over the
+  [Model Context Protocol](https://modelcontextprotocol.io) (Python MCP SDK, stdio transport).
+  Tool schemas are generated from type hints, so node names are an enum and inputs are validated.
+- **Agent (`agent.py`):** an MCP client. It launches the server, discovers its tools with
+  `list_tools`, and forwards Claude's tool calls with `call_tool`. It no longer hard-codes any
+  cluster tools; the server is the single source of truth.
+- **`submit_diagnosis` stays in the agent:** it is how this agent reports its answer, not a
+  capability of the cluster, so other MCP clients don't need it.
+- **Read-only by design:** the server can inspect nodes but never kill or freeze them. Fault
+  injection lives only in the test harness, so no MCP client can break the cluster.
 
 ### How It Works
 
-- **Tool calling:** The LLM can request `get_status(node)` to inspect node health and `get_recent_logs(node, n)` to investigate recent events.
-- **Diagnosis:** The agent classifies cluster conditions into five categories: `no_fault`, `follower_crash`, `leader_crash`, `quorum_lost`, and `hung_node`.
-- **Fault injection:** A Python harness starts a three-node cluster and injects failures by killing or suspending node processes.
-- **Evaluation:** Each diagnosis is compared against the fault injected by the harness.
+- **Diagnosis:** the agent classifies the cluster as `no_fault`, `follower_crash`,
+  `leader_crash`, `quorum_lost`, or `hung_node`.
+- **Fault injection:** the harness starts a three-node cluster and kills or suspends node processes.
+- **Dead vs. hung nodes:** a refused connection means the process is dead; a read timeout after
+  the connection is accepted means the process is alive but frozen.
+- **Evaluation:** each diagnosis is compared against the fault the harness actually injected.
 
-**Dead vs. hung nodes:** A refused connection indicates a dead process, while a read timeout after a connection is accepted indicates a potentially frozen process.
+### Evaluation
 
-### Evaluation (Preliminary)
-
-Claude was evaluated across six fault scenarios, with three runs per scenario.
+Claude Sonnet, six fault scenarios, three runs per scenario, all tool calls going through MCP.
+Three full evaluations:
 
 | Scenario | Correct |
 |---|---:|
-| No fault | 3/3 |
-| Follower crash | 2/3 |
-| Leader crash | 3/3 |
-| Quorum lost | 3/3 |
-| Hung leader | 3/3 |
-| Hung follower | 3/3 |
-| **Overall** | **17/18 (94.4%)** |
+| No fault | 9/9 |
+| Follower crash | 8/9 |
+| Leader crash | 8/8 |
+| Quorum lost | 9/9 |
+| Hung leader | 8/8 |
+| Hung follower | 9/9 |
+| **Overall** | **51/52 (98%)** |
 
-**Misclassification:** In one follower-crash test, the agent classified the failure as a leader crash. The dead node's historical log showed that it had previously become leader, but did not establish its role immediately before the crash.
+Two runs were not scored because the cluster failed to start (a harness issue, not an agent
+error). The harness now retries startup once and logs the retry, so every run is scored.
+
+Moving the tools to MCP did not change accuracy: the in-process agent scored 17/18 and 18/18
+on the same harness before the migration.
+
+**The one miss:** in a follower-crash run, the agent reported a leader crash. The crashed node
+had been leader earlier and later stepped down, but the Raft node never logs stepping down, so
+its last log line still said "became leader." The same misclassification appeared in the
+original evaluation, so it is a recurring observability gap, not random noise. Fix in progress:
+log every role change in the Raft node.
 
 ### Limitations
 
-- Only 18 evaluations across one model; results are preliminary, not a reliable benchmark.
-- Fault injection uses process termination and suspension, not actual network partitions.
-- The Raft implementation does not currently include check-quorum behavior, so a leader may continue reporting its role after losing quorum.
-- Historical logs can be misleading when leadership changes are not explicitly recorded.
+- 52 scored runs on one model; a useful signal, not a benchmark.
+- Fault injection uses process termination and suspension, not real network partitions.
+- The Raft implementation does not include check-quorum, so a leader may keep reporting its
+  role after losing quorum.
+- Role changes to follower are not logged yet (see "The one miss").
 
 ### Running the Diagnoser (Windows)
 
@@ -277,13 +316,20 @@ Requires Go, Python, and an Anthropic API key.
 go build -o bin\raftnode.exe .\cmd\node
 
 # Install Python dependencies
-pip install anthropic requests psutil
+pip install anthropic requests psutil "mcp==2.3.0"
 
 # Set your Anthropic API key
 $env:ANTHROPIC_API_KEY = "your-api-key"
 
-# Run three evaluations per scenario
+# Run three evaluations per scenario (the agent starts the MCP server itself)
 python diagnoser\eval.py 3
+```
+
+**Inspect the MCP server by hand** (requires Node.js). Start a cluster, point the server at
+its log folder, and open the MCP Inspector:
+
+```powershell
+npx @modelcontextprotocol/inspector -e RAFT_LOG_DIR="<cluster log folder>" python diagnoser\mcp_server.py
 ```
 
 ## What I'd Do Differently
