@@ -1,10 +1,38 @@
-import os, shutil, subprocess, tempfile, time
+import os, shutil, socket, subprocess, tempfile, time
 import psutil
 import requests
 
 NODES = {"node-1": "127.0.0.1:8001", "node-2": "127.0.0.1:8002", "node-3": "127.0.0.1:8003"}
 BINARY = os.environ.get("RAFT_BINARY", os.path.abspath(os.path.join("bin", "raftnode.exe")))
 
+# ---- observation (module-level so the MCP server can use it too) ----
+def node_status(nid, timeout=(3.5, 1.5)):   # (connect, read)
+    """Query a node's /status. Distinguishes a dead process from a frozen one."""
+    try:
+        return requests.get(f"http://{NODES[nid]}/status", timeout=timeout).json()
+    except requests.exceptions.ReadTimeout:
+        return {"error": "timeout: connection accepted but no response"}
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+        return {"error": "connection refused"}
+
+
+def read_log_tail(log_dir, nid, n=30):
+    """Return the last n lines of a node's log file in log_dir."""
+    path = os.path.join(log_dir, f"{nid}.log")
+    try:
+        with open(path) as f:
+            return "".join(f.readlines()[-n:]) or "(empty log)"
+    except FileNotFoundError:
+        return f"(no log file for {nid})"
+def _port_free(addr):
+    """True if nothing is listening on this host:port anymore."""
+    host, port = addr.split(":")
+    with socket.socket() as s:
+        try:
+            s.bind((host, int(port)))
+            return True
+        except OSError:
+            return False
 
 class Cluster:
     def __init__(self):
@@ -25,13 +53,8 @@ class Cluster:
             )
 
     # ---- observation ----
-    def status(self, nid, timeout=(3.5, 1.5)):   # (connect, read)
-        try:
-            return requests.get(f"http://{NODES[nid]}/status", timeout=timeout).json()
-        except requests.exceptions.ReadTimeout:
-            return {"error": "timeout: connection accepted but no response"}
-        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-            return {"error": "connection refused"}
+    def status(self, nid, timeout=(3.5, 1.5)):
+        return node_status(nid, timeout)
 
     def wait_all_up(self, timeout=20):
         end = time.time() + timeout
@@ -44,8 +67,7 @@ class Cluster:
                            f"status: { {n: self.status(n) for n in NODES} }")
 
     def tail_logs(self, nid, n=30):
-        with open(self.logfiles[nid][0]) as f:
-            return "".join(f.readlines()[-n:]) or "(empty log)"
+        return read_log_tail(self.dir, nid, n)
 
     def find_leader(self):
         leaders = [n for n in NODES if self.status(n).get("role") == "leader"]
@@ -94,7 +116,14 @@ class Cluster:
         # Suspend freezes the process: the port stays open, nothing answers.
         psutil.Process(self.procs[nid].pid).suspend()
 
-    def shutdown(self):
+    def _wait_ports_free(self, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if all(_port_free(a) for a in NODES.values()):
+                return
+            time.sleep(0.25)
+
+    def _stop_procs(self):
         for p in self.procs.values():
             try:
                 p.kill()
@@ -103,5 +132,26 @@ class Cluster:
                 pass
         for _, f in self.logfiles.values():
             f.close()
+        self.procs, self.logfiles = {}, {}
+
+    def start_clean(self, attempts=2):
+        """Start the cluster, retrying once if a node fails to come up
+        (e.g. a port still held by the previous run's process)."""
+        for attempt in range(1, attempts + 1):
+            self._wait_ports_free()
+            self.start()
+            try:
+                self.wait_all_up()
+                return
+            except RuntimeError as e:
+                self._stop_procs()
+                if attempt == attempts:
+                    raise
+                print(f"  (cluster startup failed, retrying: {e})")
+                shutil.rmtree(self.dir, ignore_errors=True)   # fresh folder: no leftover state/logs
+                self.dir = tempfile.mkdtemp(prefix="raft-")
+                time.sleep(2)
+
+    def shutdown(self):
+        self._stop_procs()
         shutil.rmtree(self.dir, ignore_errors=True)
-        

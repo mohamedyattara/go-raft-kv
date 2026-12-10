@@ -12,8 +12,7 @@ for name, inject in SCENARIOS.items():
     for i in range(RUNS):
         c = Cluster()
         try:
-            c.start()
-            c.wait_all_up()
+            c.start_clean()
             c.put(c.wait_stable_leader(), "k", "v")
             truth = inject(c)
             time.sleep(SETTLE)
