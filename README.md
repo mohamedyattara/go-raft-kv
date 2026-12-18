@@ -9,7 +9,8 @@ tools served by a read-only MCP server, evaluated against a fault-injection harn
 ## Demo
 > 3-node cluster on 3 Azure VMs with live leader election, log replication, and automatic failover.
 
-(https://github.com/user-attachments/assets/20299da5-6df6-476f-8485-6e126bed9484)
+https://github.com/user-attachments/assets/20299da5-6df6-476f-8485-6e126bed9484
+
 ## Features
 
 - **Leader election** — randomized timeouts prevent split votes; new leader elected in under 3s after failure
